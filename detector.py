@@ -32,6 +32,8 @@ class APIEndpoint:
     file: str
     line: int
     function_name: str
+    expected_params: dict = field(default_factory=dict)  # Expected request body params
+    valid_values: dict = field(default_factory=dict)  # Valid values for params (from conditionals)
     
     def __hash__(self):
         return hash((self.path, tuple(self.methods)))
@@ -45,6 +47,7 @@ class APICall:
     file: str
     line: int
     raw_code: str
+    body_params: dict = field(default_factory=dict)  # Parameters sent in request body
     
     def __hash__(self):
         return hash((self.path, self.method, self.file, self.line))
@@ -134,13 +137,129 @@ class APIDetector:
         re.IGNORECASE
     )
     
+    # Backend parameter extraction patterns
+    FLASK_REQUEST_JSON_PATTERN = re.compile(
+        r'request\.json\.get\s*\(\s*[\'"](\w+)[\'"]'
+    )
+    FLASK_REQUEST_JSON_BRACKET_PATTERN = re.compile(
+        r'request\.json\s*\[\s*[\'"](\w+)[\'"]\s*\]'
+    )
+    # Pattern for data.get('param') where data = request.json
+    DATA_GET_PATTERN = re.compile(
+        r'data\.get\s*\(\s*[\'"](\w+)[\'"]'
+    )
+    DATA_BRACKET_PATTERN = re.compile(
+        r'data\s*\[\s*[\'"](\w+)[\'"]\s*\]'
+    )
+    # Pattern to find valid values from conditionals like: if rule_type == 'protected'
+    VALID_VALUE_PATTERN = re.compile(
+        r'(\w+)\s*(?:==|!=|in)\s*[\'"](\w+)[\'"]'
+    )
+    # Pattern to find valid values from lists like: if rule_type in ['protected', 'ignore']
+    VALID_VALUES_LIST_PATTERN = re.compile(
+        r'(\w+)\s+in\s+\[([^\]]+)\]'
+    )
+    # Pattern to find default values like: data.get('rule_type', 'normal')
+    DEFAULT_VALUE_PATTERN = re.compile(
+        r'\.get\s*\(\s*[\'"](\w+)[\'"]\s*,\s*[\'"](\w+)[\'"]'
+    )
+    
+    # JavaScript body parameter patterns
+    JS_BODY_PATTERN = re.compile(
+        r'body\s*:\s*JSON\.stringify\s*\(\s*\{([^}]+)\}',
+        re.DOTALL
+    )
+    JS_PARAM_PATTERN = re.compile(
+        r'(\w+)\s*:\s*[\'"]([^\'"]+)[\'"]'
+    )
+    
     def __init__(self, project_path: str):
         self.project_path = Path(project_path)
         self.endpoints: list[APIEndpoint] = []
+        self.known_enums: dict[str, set] = {}  # param_name -> valid values
         self.api_calls: list[APICall] = []
         
+    # Pattern to find enum-like definitions: VALID_TYPES = ['a', 'b', 'c']
+    ENUM_LIST_PATTERN = re.compile(
+        r'(?:VALID_|ALLOWED_|SUPPORTED_)?(\w+(?:_TYPES?|_VALUES?|_OPTIONS?)?)\s*=\s*\[([^\]]+)\]',
+        re.IGNORECASE
+    )
+    # Pattern to find if x in ['a', 'b'] validation
+    VALIDATION_IN_LIST_PATTERN = re.compile(
+        r'if\s+(\w+)\s+(?:not\s+)?in\s+\[([^\]]+)\]'
+    )
+    # Pattern to find SQL CHECK constraints: CHECK(column IN ('a', 'b', 'c'))
+    SQL_CHECK_PATTERN = re.compile(
+        r'CHECK\s*\(\s*(\w+)\s+IN\s*\(\s*([^)]+)\s*\)',
+        re.IGNORECASE
+    )
+    # Pattern to find == comparisons that hint at valid values
+    EQUALITY_CHECK_PATTERN = re.compile(
+        r"(\w+)\s*==\s*['\"](\w+)['\"]"
+    )
+    
+    def _scan_for_enums(self):
+        """Pre-scan for enum-like value definitions across the codebase"""
+        for root, dirs, files in os.walk(self.project_path):
+            dirs[:] = [d for d in dirs if d not in {
+                'node_modules', '__pycache__', '.git', 'venv', 'env',
+                'dist', 'build', '.next', 'coverage'
+            }]
+            
+            for file in files:
+                if file.endswith('.py'):
+                    filepath = Path(root) / file
+                    try:
+                        content = filepath.read_text(encoding='utf-8', errors='ignore')
+                    except Exception:
+                        continue
+                    
+                    # Find VALID_TYPES = [...] style definitions
+                    for match in self.ENUM_LIST_PATTERN.finditer(content):
+                        var_name = match.group(1).lower()
+                        values_str = match.group(2)
+                        values = set(re.findall(r'[\'"](\w+)[\'"]', values_str))
+                        if values:
+                            # Normalize name: RULE_TYPES -> rule_type, VALID_TYPES -> type
+                            normalized = var_name.replace('valid_', '').replace('allowed_', '')
+                            normalized = normalized.replace('supported_', '').rstrip('s')
+                            if normalized not in self.known_enums:
+                                self.known_enums[normalized] = set()
+                            self.known_enums[normalized].update(values)
+                    
+                    # Find if x in ['a', 'b'] validation patterns
+                    for match in self.VALIDATION_IN_LIST_PATTERN.finditer(content):
+                        var_name = match.group(1).lower()
+                        values_str = match.group(2)
+                        values = set(re.findall(r'[\'"](\w+)[\'"]', values_str))
+                        if values:
+                            if var_name not in self.known_enums:
+                                self.known_enums[var_name] = set()
+                            self.known_enums[var_name].update(values)
+                    
+                    # Find SQL CHECK constraints: CHECK(column IN ('a', 'b', 'c'))
+                    for match in self.SQL_CHECK_PATTERN.finditer(content):
+                        col_name = match.group(1).lower()
+                        values_str = match.group(2)
+                        values = set(re.findall(r'[\'"](\w+)[\'"]', values_str))
+                        if values:
+                            if col_name not in self.known_enums:
+                                self.known_enums[col_name] = set()
+                            self.known_enums[col_name].update(values)
+                    
+                    # Find == comparisons that hint at valid values
+                    for match in self.EQUALITY_CHECK_PATTERN.finditer(content):
+                        var_name = match.group(1).lower()
+                        value = match.group(2)
+                        # Only track if it looks like a type/status field
+                        if any(hint in var_name for hint in ['type', 'status', 'state', 'mode', 'kind']):
+                            if var_name not in self.known_enums:
+                                self.known_enums[var_name] = set()
+                            self.known_enums[var_name].add(value)
+    
     def scan(self):
         """Scan the project for endpoints and calls"""
+        self._scan_for_enums()
         for root, dirs, files in os.walk(self.project_path):
             # Skip common non-source directories
             dirs[:] = [d for d in dirs if d not in {
@@ -177,16 +296,71 @@ class APIDetector:
             # Find line number
             line_num = content[:match.start()].count('\n') + 1
             
-            # Find function name (next def after decorator)
-            func_match = re.search(r'def\s+(\w+)', content[match.end():])
+            # Find function name and body (next def after decorator)
+            func_match = re.search(r'def\s+(\w+)[^:]*:(.*?)(?=\n(?:@|def\s|class\s)|$)', 
+                                   content[match.end():], re.DOTALL)
             func_name = func_match.group(1) if func_match else 'unknown'
+            func_body = func_match.group(2) if func_match else ''
+            
+            # Extract expected parameters from function body
+            expected_params = {}
+            valid_values = {}
+            
+            # Find request.json.get('param') patterns
+            for param_match in self.FLASK_REQUEST_JSON_PATTERN.finditer(func_body):
+                param_name = param_match.group(1)
+                expected_params[param_name] = True
+            
+            # Find request.json['param'] patterns
+            for param_match in self.FLASK_REQUEST_JSON_BRACKET_PATTERN.finditer(func_body):
+                param_name = param_match.group(1)
+                expected_params[param_name] = True
+            
+            # Find data.get('param') patterns (where data = request.json)
+            for param_match in self.DATA_GET_PATTERN.finditer(func_body):
+                param_name = param_match.group(1)
+                expected_params[param_name] = True
+            
+            # Find data['param'] patterns
+            for param_match in self.DATA_BRACKET_PATTERN.finditer(func_body):
+                param_name = param_match.group(1)
+                expected_params[param_name] = True
+            
+            # Find default values which hint at valid values
+            for default_match in self.DEFAULT_VALUE_PATTERN.finditer(func_body):
+                param_name = default_match.group(1)
+                default_value = default_match.group(2)
+                if param_name not in valid_values:
+                    valid_values[param_name] = set()
+                valid_values[param_name].add(default_value)
+            
+            # Find valid values from conditionals
+            for val_match in self.VALID_VALUE_PATTERN.finditer(func_body):
+                var_name = val_match.group(1)
+                value = val_match.group(2)
+                if var_name in expected_params or var_name.replace('_', '') in [p.replace('_', '') for p in expected_params]:
+                    if var_name not in valid_values:
+                        valid_values[var_name] = set()
+                    valid_values[var_name].add(value)
+            
+            # Find valid values from list checks like: if x in ['a', 'b']
+            for list_match in self.VALID_VALUES_LIST_PATTERN.finditer(func_body):
+                var_name = list_match.group(1)
+                values_str = list_match.group(2)
+                values = re.findall(r'[\'"](\w+)[\'"]', values_str)
+                if var_name in expected_params:
+                    if var_name not in valid_values:
+                        valid_values[var_name] = set()
+                    valid_values[var_name].update(values)
             
             self.endpoints.append(APIEndpoint(
                 path=path,
                 methods=methods,
                 file=str(filepath.relative_to(self.project_path)),
                 line=line_num,
-                function_name=func_name
+                function_name=func_name,
+                expected_params=expected_params,
+                valid_values={k: list(v) for k, v in valid_values.items()}
             ))
         
         # Find FastAPI routes
@@ -206,6 +380,26 @@ class APIDetector:
                 function_name=func_name
             ))
     
+    def _extract_body_params(self, content: str, start_pos: int) -> dict:
+        """Extract body parameters from a fetch call"""
+        # Look for the full fetch call including body
+        # Search forward from start_pos to find the closing of fetch()
+        search_area = content[start_pos:start_pos + 2000]  # Look ahead 2000 chars
+        
+        body_params = {}
+        
+        # Find body: JSON.stringify({...})
+        body_match = self.JS_BODY_PATTERN.search(search_area)
+        if body_match:
+            body_content = body_match.group(1)
+            # Extract key: 'value' pairs
+            for param_match in self.JS_PARAM_PATTERN.finditer(body_content):
+                param_name = param_match.group(1)
+                param_value = param_match.group(2)
+                body_params[param_name] = param_value
+        
+        return body_params
+    
     def _scan_js_file(self, filepath: Path):
         """Scan JavaScript/TypeScript file for API calls"""
         try:
@@ -224,12 +418,14 @@ class APIDetector:
             key = (path, method, line_num)
             if key not in found_calls:
                 found_calls.add(key)
+                body_params = self._extract_body_params(content, match.start())
                 self.api_calls.append(APICall(
                     path=path,
                     method=method,
                     file=rel_path,
                     line=line_num,
-                    raw_code=content[match.start():match.end()][:100]
+                    raw_code=content[match.start():match.end()][:100],
+                    body_params=body_params
                 ))
         
         # Find fetch calls with explicit method (regular strings)
@@ -240,12 +436,14 @@ class APIDetector:
             key = (path, method, line_num)
             if key not in found_calls:
                 found_calls.add(key)
+                body_params = self._extract_body_params(content, match.start())
                 self.api_calls.append(APICall(
                     path=path,
                     method=method,
                     file=rel_path,
                     line=line_num,
-                    raw_code=content[match.start():match.end()][:100]
+                    raw_code=content[match.start():match.end()][:100],
+                    body_params=body_params
                 ))
         
         # Find simple fetch calls without options (default GET) - template literals
@@ -448,9 +646,77 @@ class MismatchAnalyzer:
     def analyze(self):
         """Run all mismatch analyses"""
         self._analyze_api_mismatches()
+        self._analyze_parameter_mismatches()
         self._analyze_function_mismatches()
         self._find_orphan_endpoints()
         return self.mismatches
+    
+    def _analyze_parameter_mismatches(self):
+        """Find API calls that send invalid parameter values"""
+        for call in self.api_detector.api_calls:
+            if not call.body_params:
+                continue
+            
+            # Find matching endpoint
+            for endpoint in self.api_detector.endpoints:
+                if self._paths_match(call.path, endpoint.path) and call.method in endpoint.methods:
+                    # Check each parameter sent by the call
+                    for param_name, param_value in call.body_params.items():
+                        # Build valid values from multiple sources
+                        valid = set()
+                        source = None
+                        
+                        # 1. Check endpoint-specific valid values
+                        if param_name in endpoint.valid_values:
+                            valid.update(endpoint.valid_values[param_name])
+                            source = 'endpoint'
+                        
+                        # 2. Check known enums from codebase scan
+                        param_key = param_name.lower().replace('_', '')
+                        for enum_name, enum_values in self.api_detector.known_enums.items():
+                            # Match if param name contains enum name or vice versa
+                            enum_key = enum_name.replace('_', '')
+                            if param_key in enum_key or enum_key in param_key:
+                                valid.update(enum_values)
+                                source = 'codebase enum'
+                        
+                        # If we found valid values, check if the sent value is valid
+                        if valid and param_value not in valid:
+                            # Error if we have multiple valid values (explicit validation)
+                            # Warning if only one value (might be incomplete detection)
+                            severity = 'error' if len(valid) > 1 else 'warning'
+                            self.mismatches.append(Mismatch(
+                                type='invalid_param_value',
+                                severity=severity,
+                                source=call,
+                                target=endpoint,
+                                message=f"Parameter '{param_name}' has value '{param_value}' (valid: {', '.join(sorted(valid))})",
+                                suggestion=f"Valid values are: {', '.join(sorted(valid))}"
+                            ))
+                        
+                        # Check for parameters that look like they should match but don't exist
+                        # (e.g., sending 'type' when backend expects 'rule_type')
+                        if param_name not in endpoint.expected_params:
+                            # Look for similar parameter names
+                            similar = [p for p in endpoint.expected_params 
+                                      if param_name in p or p in param_name]
+                            if similar:
+                                self.mismatches.append(Mismatch(
+                                    type='param_name_mismatch',
+                                    severity='warning',
+                                    source=call,
+                                    target=endpoint,
+                                    message=f"Sending parameter '{param_name}' but endpoint expects similar: {similar}",
+                                    suggestion=f"Did you mean: {similar[0]}?"
+                                ))
+                    
+                    # Check for missing required parameters
+                    for expected_param in endpoint.expected_params:
+                        if expected_param not in call.body_params:
+                            # This could be a warning - param might be optional
+                            pass  # Skip for now, too many false positives
+                    
+                    break  # Found matching endpoint
     
     def _normalize_path(self, path: str) -> str:
         """Normalize API path for comparison (handle template variables)"""
@@ -667,6 +933,8 @@ class ReportGenerator:
         type_titles = {
             'missing_endpoint': '🔴 MISSING ENDPOINTS (Frontend calls with no backend)',
             'method_mismatch': '🟡 METHOD MISMATCHES (Wrong HTTP method)',
+            'invalid_param_value': '🔴 INVALID PARAMETER VALUES (Wrong value sent to backend)',
+            'param_name_mismatch': '🟡 PARAMETER NAME MISMATCHES (Possible typo in param name)',
             'missing_function': '🔴 MISSING FUNCTIONS (Calls to undefined methods)',
             'orphan_endpoint': '🔵 ORPHAN ENDPOINTS (Defined but never called)',
         }
@@ -908,6 +1176,8 @@ class ReportGenerator:
             type_info = {
                 'missing_endpoint': ('🔴 Missing Endpoints', 'Frontend calls with no backend handler'),
                 'method_mismatch': ('🟡 Method Mismatches', 'Wrong HTTP method used'),
+                'invalid_param_value': ('🔴 Invalid Parameter Values', 'Wrong value sent to backend'),
+                'param_name_mismatch': ('🟡 Parameter Name Mismatches', 'Possible typo in parameter name'),
                 'missing_function': ('🔴 Missing Functions', 'Calls to undefined methods'),
                 'orphan_endpoint': ('🔵 Orphan Endpoints', 'Defined but never called'),
             }
